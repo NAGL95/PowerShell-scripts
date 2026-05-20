@@ -1,0 +1,68 @@
+#requires -RunAsAdministrator
+
+#region НАСТРОЙКИ (измените под свою сеть)
+$newComputerName = "TESTNAME"
+$ipAddress       = "192.168.1.2"
+$prefixLength    = 24                     # маска: 24 = 255.255.255.0
+$defaultGateway  = "192.168.1.1"
+$dnsServers      = @("8.8.4.4", "8.8.8.8")   # можно один: @("192.168.1.1")
+#endregion
+
+# 1. Проверка прав администратора
+if (-NOT ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
+    Write-Error "Этот скрипт необходимо запускать от имени администратора."
+    exit 1
+}
+# 2. Переименование компьютера
+Write-Host "Переименование компьютера в '$newComputerName'..." -ForegroundColor Cyan
+try {
+    Rename-Computer -NewName $newComputerName -Force -ErrorAction Stop
+    Write-Host "Имя компьютера успешно изменено." -ForegroundColor Green
+} catch {
+    Write-Error "Не удалось переименовать компьютер: $($_.Exception.Message)"
+    exit 2
+}
+# 3. Поиск активного физического Ethernet/Wi-Fi адаптера
+$adapter = Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
+if (-not $adapter) {
+    Write-Error "Активный физический сетевой адаптер не найден. Проверьте подключение."
+    exit 3
+}
+Write-Host "Найден активный адаптер: $($adapter.Name) (InterfaceIndex: $($adapter.InterfaceIndex))" -ForegroundColor Cyan
+# 4. Настройка статического IP-адреса
+try {
+    $idx = $adapter.InterfaceIndex
+
+    # 4.1 Удаляем маршрут по умолчанию (шлюз) — иначе New-NetIPAddress упадёт с конфликтом
+    Remove-NetRoute -InterfaceIndex $idx -DestinationPrefix "0.0.0.0/0" `
+                    -Confirm:$false -ErrorAction SilentlyContinue
+
+    # 4.2 Удаляем все IPv4-адреса на адаптере
+    Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
+
+    # 4.3 Назначаем новый статический IP + шлюз
+    New-NetIPAddress -InterfaceIndex $idx `
+                     -IPAddress $ipAddress `
+                     -PrefixLength $prefixLength `
+                     -DefaultGateway $defaultGateway `
+                     -AddressFamily IPv4 `
+                     -ErrorAction Stop
+
+    Write-Host "IP $ipAddress/$prefixLength, шлюз $defaultGateway — установлены." -ForegroundColor Green
+
+    # 4.4 DNS
+    Set-DnsClientServerAddress -InterfaceIndex $idx `
+                                -ServerAddresses $dnsServers `
+                                -ErrorAction Stop
+
+    Write-Host "DNS ($($dnsServers -join ', ')) — установлен." -ForegroundColor Green
+
+} catch {
+    Write-Error "Ошибка при настройке IP: $($_.Exception.Message)"
+    exit 4
+}
+# 5. Автоматическая перезагрузка
+Write-Host "Изменения применены. Компьютер будет перезагружен через 5 секунд. Нажмите Ctrl+C для отмены." -ForegroundColor Magenta
+Start-Sleep -Seconds 5
+Restart-Computer -Force
